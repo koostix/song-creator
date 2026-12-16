@@ -16,9 +16,9 @@ targets:
       path: SongCreator/App/Info.plist
       properties:
         CFBundleDisplayName: Song Creator
-        CFBundleShortVersionString: "1.0.0"
+        CFBundleShortVersionString: "1.1.0"
         NSHumanReadableCopyright: "Copyright © 2026 Paul Shuler. MIT License."
-        CFBundleVersion: "1"
+        CFBundleVersion: "2"
         LSApplicationCategoryType: public.app-category.music
         NSMicrophoneUsageDescription: Song Creator records your instruments and vocals from your audio interface or microphone.
         NSHighResolutionCapable: true

@@ -39,7 +39,7 @@ A native macOS multitrack recorder for getting a song down in one sitting: recor
 
 Requires macOS 15 or later, on Apple Silicon or Intel.
 
-1. Download `Song-Creator-1.0.0.zip` from the [latest release](https://github.com/koostix/song-creator/releases/latest).
+1. Download `Song-Creator-1.1.0.zip` from the [latest release](https://github.com/koostix/song-creator/releases/latest).
 2. Unzip it and move **Song Creator** to Applications.
 3. Open it. The first time, macOS blocks it because the app isn't notarized (that takes a paid Apple Developer membership):
    - Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
