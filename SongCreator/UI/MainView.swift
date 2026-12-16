@@ -107,8 +107,8 @@ struct MainView: View {
             case "p": shift ? s.punchSelection() : s.edit { $0.punchEnabled.toggle() }
             case "c": s.song.clickEnabled.toggle()
             case "m":
-                if shift { s.addMarker() } else { s.forSelectedTracks(fallback: selected) { $0.mute.toggle() } }
-            case "s": s.forSelectedTracks(fallback: selected) { $0.solo.toggle() }
+                if shift { s.addMarker() } else { s.toggleSelected(.mute, fallback: selected) }
+            case "s": s.toggleSelected(.solo, fallback: selected)
             case "a": s.toggleArmSelected(fallback: selected)
             case "t": s.addTrack(kind: shift ? .midi : .audio)
             case "x":
@@ -240,6 +240,12 @@ struct TransportBar: View {
                           help: "Auto punch (P). Select a range and press ⇧P to set it.") { session.edit { $0.punchEnabled.toggle() } }
                 LitButton(label: "CLICK", on: session.song.clickEnabled, color: Theme.accent, width: 42,
                           help: "Metronome (C)") { session.song.clickEnabled.toggle() }
+                LitButton(label: "WRITE", on: session.song.isWritingAutomation, color: Theme.record, width: 46,
+                          help: session.song.isWritingAutomation
+                            ? "Writing automation: moves made during playback are recorded. Click to put every track and the Master row back in Read."
+                            : "Write automation on every track and the Master row: while the song plays, any fader, knob, switch or plugin setting you move is recorded from then until you stop.") {
+                    session.toggleWriteAll()
+                }
                 RecordOptionsMenu(session: session)
             }
 

@@ -91,7 +91,7 @@ extension Session {
     /// Live (non-undoable) binding into a track's channel strip, for knobs and faders.
     func stripBinding<T>(_ id: UUID, _ key: WritableKeyPath<ChannelStrip, T>) -> Binding<T> {
         Binding(
-            get: { (self.song.tracks.first { $0.id == id }?.strip ?? ChannelStrip())[keyPath: key] },
+            get: { (self.song.tracks.first { $0.id == id }.map(self.shown)?.strip ?? ChannelStrip())[keyPath: key] },
             set: { v in self.updateTrack(id, undoable: false) { $0.strip[keyPath: key] = v } })
     }
 }
@@ -102,7 +102,8 @@ struct ChannelStripView: View {
 
     var body: some View {
         let id = track.id
-        let s = track.strip
+        let live = session.shown(track)
+        let s = live.strip
         VStack(spacing: 4) {
             Text(track.name).font(.system(size: 10, weight: .bold)).lineLimit(1)
                 .frame(maxWidth: .infinity)
@@ -112,8 +113,8 @@ struct ChannelStripView: View {
             InsertSlots(session: session, track: track)
 
             HStack(spacing: 3) {
-                LitButton(label: "EQ", on: s.eqOn, width: 24) { session.updateTrack(id) { $0.strip.eqOn.toggle() } }
-                LitButton(label: "HP", on: s.hpfOn, width: 24, help: "High-pass at 90 Hz") { session.updateTrack(id) { $0.strip.hpfOn.toggle() } }
+                LitButton(label: "EQ", on: s.eqOn, width: 24) { session.toggleSetting(id, .eqOn, undoable: true) }
+                LitButton(label: "HP", on: s.hpfOn, width: 24, help: "High-pass at 90 Hz") { session.toggleSetting(id, .hpfOn, undoable: true) }
             }
             HStack(spacing: 0) {
                 Knob(value: session.stripBinding(id, \.lowGain), range: -12...12, label: "Low",
@@ -131,7 +132,7 @@ struct ChannelStripView: View {
             }
             .opacity(s.eqOn ? 1 : 0.4)
 
-            LitButton(label: "COMP", on: s.compOn, color: .green, width: 50) { session.updateTrack(id) { $0.strip.compOn.toggle() } }
+            LitButton(label: "COMP", on: s.compOn, color: .green, width: 50) { session.toggleSetting(id, .compOn, undoable: true) }
             HStack(spacing: 0) {
                 Knob(value: session.stripBinding(id, \.compThreshold), range: -40...0, defaultValue: -18, label: "Thresh",
                      format: { String(format: "%.0f dB", $0) }, color: .green)
@@ -151,8 +152,8 @@ struct ChannelStripView: View {
             }
             Text(s.volumeDB.dbString).font(.system(size: 9, design: .monospaced)).foregroundStyle(Theme.dim)
             HStack(spacing: 3) {
-                LitButton(label: "M", on: track.mute, color: .orange) { session.updateTrack(id, undoable: false) { $0.mute.toggle() } }
-                LitButton(label: "S", on: track.solo, color: .yellow) { session.updateTrack(id, undoable: false) { $0.solo.toggle() } }
+                LitButton(label: "M", on: live.mute, color: .orange) { session.toggleSetting(id, .mute) }
+                LitButton(label: "S", on: live.solo, color: .yellow) { session.toggleSetting(id, .solo) }
             }
         }
         .padding(.bottom, 6)
@@ -215,9 +216,10 @@ struct BusStrip: View {
                 MeterBar(level: { [audio = session.audio, id = bus.id] in audio.meters.level(id) }).frame(width: 5, height: 96)
             }
             .help("Return: how much of the bus goes into the mix")
-            Text(bus.returnDB.dbString).font(.system(size: 9, design: .monospaced)).foregroundStyle(Theme.dim)
-            LitButton(label: "M", on: bus.mute, color: .orange, help: "Mute the bus") {
-                session.updateBus(bus.id, undoable: false) { $0.mute.toggle() }
+            Text(session.shownValue(Song.masterID, .busReturn(bus.id)).dbString)
+                .font(.system(size: 9, design: .monospaced)).foregroundStyle(Theme.dim)
+            LitButton(label: "M", on: session.shownValue(Song.masterID, .busMute(bus.id)) >= 0.5, color: .orange, help: "Mute the bus") {
+                session.toggleSetting(Song.masterID, .busMute(bus.id))
             }
         }
         .padding(.bottom, 6)
@@ -269,14 +271,17 @@ struct MasterStrip: View {
             // The mix flows top to bottom: the master's plugins, then the fader, then the limiter.
             InsertSlots(masterOf: session)
                 .padding(.top, -4)
-            LitButton(label: "LIMIT", on: session.song.master.limiterOn, color: .green, width: 52,
-                      help: "Peak limiter on the mix bus, after the master's plugins and fader") { session.song.master.limiterOn.toggle() }
+            LitButton(label: "LIMIT", on: session.shownValue(Song.masterID, .limiterOn) >= 0.5, color: .green, width: 52,
+                      help: "Peak limiter on the mix bus, after the master's plugins and fader") {
+                session.toggleSetting(Song.masterID, .limiterOn)
+            }
             HStack(spacing: 3) {
-                Fader(db: $session.song.master.volumeDB, height: 150)
+                Fader(db: Binding(get: { session.shownValue(Song.masterID, .volume) },
+                                  set: { session.song.master.volumeDB = $0 }), height: 150)
                 MeterBar(level: { [audio = session.audio] in audio.meters.level(MeterStore.masterID) })
                     .frame(width: 6, height: 142)
             }
-            Text(session.song.master.volumeDB.dbString).font(.system(size: 9, design: .monospaced)).foregroundStyle(Theme.dim)
+            Text(session.shownValue(Song.masterID, .volume).dbString).font(.system(size: 9, design: .monospaced)).foregroundStyle(Theme.dim)
         }
         .padding(.bottom, 6)
         .frame(width: 110)

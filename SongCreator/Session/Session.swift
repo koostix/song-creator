@@ -210,6 +210,15 @@ final class Session {
     @ObservationIgnored private var pluginStates: [UUID: Data] = [:]
 
     @ObservationIgnored let audio = AudioEngine()
+    /// The song time the mixer shows automated settings at: the playhead, kept up while automation plays.
+    private(set) var mixTime: Double = 0
+    @ObservationIgnored private var writer = AutomationWriter()
+    /// The song before the current write pass, and how deep the undo stack was then.
+    @ObservationIgnored private var writeUndo: (base: Song, depth: Int)?
+    @ObservationIgnored private var capturing = false
+    @ObservationIgnored private var lastWritePosition: Double = 0
+    /// The devices the engine was last built for.
+    @ObservationIgnored private var builtDevices: (input: AudioDeviceID?, output: AudioDeviceID?) = (nil, nil)
     @ObservationIgnored let recorder = Recorder()
     @ObservationIgnored let midi = MIDIInput.shared
     @ObservationIgnored private(set) var transport: Transport!
@@ -302,6 +311,9 @@ final class Session {
             self.audio.sync(self.song)
             self.pluginRevision += 1
         }
+        audio.onParameterMoved = { [weak self] slot, address, value in
+            DispatchQueue.main.async { self?.pluginParameterMoved(slot, address, value) }
+        }
         armedMIDI = song.tracks.filter { $0.kind == .midi && $0.armed }.map(\.id)
         updateSelectedMIDI()   // which MIDI tracks play outboard gear, before any note arrives
         if let view = Prefs.timelineView(song.id) {
@@ -364,8 +376,8 @@ final class Session {
         if message != nil, message == deviceMessage { message = nil }
         deviceMessage = nil
         let inDev = AudioDevices.device(uid: inputUID)?.id, outDev = AudioDevices.device(uid: outputUID)?.id
-        let resolvedIn = inDev ?? AudioDevices.defaultDevice(input: true)
-        let resolvedOut = outDev ?? AudioDevices.defaultDevice(input: false)
+        let (resolvedIn, resolvedOut) = resolvedDevices()
+        builtDevices = (resolvedIn, resolvedOut)
         for dev in [resolvedIn, resolvedOut] {
             if let dev { AudioDevices.setBufferSize(dev, frames: bufferFrames) }
         }
@@ -431,6 +443,13 @@ final class Session {
     }
 
     /// With the app's own hardware connection: rebuild when a chosen device goes away or changes rate.
+    /// The devices the engine should run on: the saved ones, or the system defaults where one isn't available.
+    /// No input when input is switched off.
+    private func resolvedDevices() -> (input: AudioDeviceID?, output: AudioDeviceID?) {
+        let input = AudioDevices.device(uid: inputUID)?.id ?? AudioDevices.defaultDevice(input: true)
+        return (inputEnabled ? input : nil, AudioDevices.device(uid: outputUID)?.id ?? AudioDevices.defaultDevice(input: false))
+    }
+
     private func watchDevices() {
         for l in deviceListeners { AudioDevices.removeListener(l) }
         deviceListeners = []
@@ -446,11 +465,14 @@ final class Session {
 
     private func deviceChanged() {
         guard audio.usesOwnIO, !isRecording, exportProgress == nil else { return }
-        // Our own rate alignments echo here; only a device that's gone or no longer at the engine's rate matters.
+        // Our own rate alignments and aggregate device echo here. What matters is a device the engine should now
+        // be using instead (a saved one unplugged or plugged back in, a new default it had fallen back on), or a
+        // saved one no longer at the engine's rate. A saved device that was already missing changes nothing.
+        let now = resolvedDevices()
+        let swapped = now.input != builtDevices.input || now.output != builtDevices.output
         let ids = [AudioDevices.device(uid: inputUID)?.id, AudioDevices.device(uid: outputUID)?.id]
-        let missing = [inputUID, outputUID].compactMap { $0 }.contains { AudioDevices.device(uid: $0) == nil }
         let rateMoved = ids.compactMap { $0 }.contains { AudioDevices.sampleRate($0) != audio.sampleRate }
-        guard missing || rateMoved else { return }
+        guard swapped || rateMoved else { return }
         message = "Audio device changed — reconnected."
         rebuildEngine()
     }
@@ -594,6 +616,9 @@ final class Session {
     // MARK: - Song changes, undo, save
 
     private func songDidChange(from old: Song) {
+        if !capturing, isPlaying, song.isWritingAutomation, let t = transport.currentPosition() {
+            captureMoves(from: old, at: t)
+        }
         // Rewiring tracks waits for the transport's current chunk, so it can't schedule onto a removed player.
         func wiring(_ s: Song) -> [String] {
             s.tracks.map { "\($0.id)\($0.kind)\($0.channels)\($0.inputChannel)\($0.instrument?.id.uuidString ?? "")\($0.external?.audioReturn == true)" }
@@ -610,6 +635,8 @@ final class Session {
         midiLock.unlock()
         updateSelectedMIDI()
         scheduleSave()
+        // Playback follows automation only when it started with some: start again from here when that changes.
+        if old.hasAutomation != song.hasAutomation { restartIfPlaying() }
     }
 
     /// Make an undoable change. Restarts playback so arrangement edits are heard at once.
@@ -630,6 +657,7 @@ final class Session {
     var canRedo: Bool { !redoStack.isEmpty && !isRecording }
 
     func undo() {
+        if isPlaying { finishWriting(at: lastWritePosition) }
         guard canUndo, let prev = undoStack.popLast() else { return }
         redoStack.append(song)
         song = prev
@@ -637,6 +665,7 @@ final class Session {
     }
 
     func redo() {
+        if isPlaying { finishWriting(at: lastWritePosition) }
         guard canRedo, let next = redoStack.popLast() else { return }
         undoStack.append(song)
         song = next
@@ -646,7 +675,6 @@ final class Session {
     private func arrangementDiffers(_ a: Song, _ b: Song) -> Bool {
         a.tracks.map(\.comp) != b.tracks.map(\.comp) || a.tracks.map(\.takes) != b.tracks.map(\.takes)
             || a.loop != b.loop || a.loopEnabled != b.loopEnabled || a.tempo != b.tempo
-            || a.hasAutomation != b.hasAutomation
     }
 
     private func scheduleSave() {
@@ -776,14 +804,14 @@ final class Session {
     /// Live (non-undoable) binding to a track's send level for one bus.
     func sendBinding(track: UUID, bus: UUID) -> Binding<Double> {
         Binding(
-            get: { self.song.tracks.first { $0.id == track }?.strip.sends[bus] ?? 0 },
+            get: { self.shownValue(track, .send(bus)) },
             set: { v in self.updateTrack(track, undoable: false) { $0.strip.sends[bus] = v > 0 ? v : nil } })
     }
 
     /// Live binding to a bus's return level.
     func busReturnBinding(_ id: UUID) -> Binding<Double> {
         Binding(
-            get: { self.song.buses.first { $0.id == id }?.returnDB ?? 0 },
+            get: { self.shownValue(Song.masterID, .busReturn(id)) },
             set: { v in self.updateBus(id, undoable: false) { $0.returnDB = v } })
     }
 
@@ -856,6 +884,20 @@ final class Session {
         audio.meters.decay()
         guard isPlaying, let pos = transport.currentPosition() else { return }
         playhead.position = pos
+        if !writer.isEmpty {
+            if pos < lastWritePosition - 0.1 {
+                // Back to the loop's start: the passes end where the loop did.
+                finishWriting(at: lastWritePosition)
+            } else if writer.passes.keys.contains(where: { !song.automation($0.owner).writing }) {
+                // Write was turned off: those passes end here.
+                var s = song
+                let stillWriting = Set(([Song.masterID] + s.tracks.map(\.id)).filter { s.automation($0).writing })
+                writer.finish(at: pos, in: &s) { !stillWriting.contains($0.owner) }
+                setCaptured(s)
+            }
+        }
+        lastWritePosition = pos
+        if song.hasAutomation, mixTime != pos { mixTime = pos }
         if followPlayhead && !followSuspended {
             let visible = timelineWidth / pixelsPerSecond
             if pos > scrollX + visible * 0.92 || pos < scrollX {
@@ -876,6 +918,9 @@ final class Session {
         guard exportProgress == nil else { return }
         guard ensureRunning() else { return }
         followSuspended = false
+        if isPlaying { finishWriting(at: lastWritePosition) }
+        lastWritePosition = position
+        mixTime = position
         playStart = position
         audio.applyAutomation(song, at: position)
         transport.start(PlayRequest(song: song, position: position, loop: loopRange))
@@ -885,11 +930,13 @@ final class Session {
     func stop() {
         guard isPlaying else { return }
         let stoppedAt = transport.currentPosition() ?? playhead.position
+        finishWriting(at: stoppedAt)
         isPlaying = false
         let wasRecording = isRecording
         if wasRecording { finishRecording() }
         transport.stop()
         playhead.position = returnOnStop ? playStart : max(0, stoppedAt)
+        mixTime = playhead.position
         if wasRecording { deviceChanged() }   // a device change that arrived during the take was held back
     }
 
@@ -909,6 +956,7 @@ final class Session {
         } else {
             playhead.position = t
             playStart = t
+            mixTime = t
             audio.applyAutomation(song, at: t)
         }
     }
@@ -1281,48 +1329,113 @@ final class Session {
     }
 
     /// The built-in settings a lane can move, in menu order (plugin parameters come on top of these).
-    func automationTargets(_ owner: UUID) -> [AutoTarget] {
-        if owner == Song.masterID {
-            return [.volume, .limiterOn] + song.buses.flatMap { [AutoTarget.busReturn($0.id), .busMute($0.id)] }
-        }
-        return [.volume, .pan, .mute, .solo, .eqOn, .hpfOn, .lowGain, .midGain, .midFreq, .highGain,
-                .compOn, .compThreshold, .compMakeup] + song.buses.map { .send($0.id) }
-    }
+    func automationTargets(_ owner: UUID) -> [AutoTarget] { song.automationTargets(owner) }
 
-    /// The setting's value without automation: what the mixer shows.
+    /// The setting's value without automation: what the mixer holds.
     func staticValue(_ owner: UUID, _ target: AutoTarget) -> Double {
-        func b(_ v: Bool) -> Double { v ? 1 : 0 }
         if case .plugin(let slot, let address) = target {
             return Double(audio.unit(slot)?.auAudioUnit.parameterTree?.parameter(withAddress: address)?.value ?? 0)
         }
-        if owner == Song.masterID {
-            let m = song.master
-            switch target {
-            case .volume: return m.volumeDB
-            case .limiterOn: return b(m.limiterOn)
-            case .busReturn(let id): return song.buses.first { $0.id == id }?.returnDB ?? 0
-            case .busMute(let id): return b(song.buses.first { $0.id == id }?.mute ?? false)
-            default: return 0
+        return song.staticValue(owner, target) ?? 0
+    }
+
+    /// What the mixer shows for a setting: its automated value at `mixTime` where it has a curve.
+    func shownValue(_ owner: UUID, _ target: AutoTarget) -> Double {
+        song.liveValue(owner, target, at: mixTime) ?? 0
+    }
+
+    /// A track's settings as the mixer shows them: automated where it has curves.
+    func shown(_ track: Track) -> Track.Live {
+        track.auto.isActive ? track.live(at: mixTime) : Track.Live(strip: track.strip, mute: track.mute, solo: track.solo)
+    }
+
+    /// Flip a switch on each selected track (or `fallback`), from what the mixer shows.
+    func toggleSelected(_ target: AutoTarget, fallback: UUID?) {
+        let ids = selectedTrackIDs.isEmpty ? (fallback.map { [$0] } ?? []) : Array(selectedTrackIDs)
+        for id in ids { toggleSetting(id, target) }
+    }
+
+    /// Flip a switch (mute, solo, EQ, compressor, limiter, bus mute) from what the mixer shows. In Write mode
+    /// during playback the flip is recorded.
+    func toggleSetting(_ owner: UUID, _ target: AutoTarget, undoable: Bool = false) {
+        let flipped: Double = shownValue(owner, target) >= 0.5 ? 0 : 1
+        if isPlaying, song.automation(owner).writing, let t = transport.currentPosition() {
+            var s = song
+            let before = s.staticValue(owner, target)
+            s.setStatic(owner, target, flipped)
+            beginWriteUndo(song)
+            writer.record(owner, target, flipped, at: t, before: before, in: &s)
+            setCaptured(s)
+        } else if undoable {
+            edit { $0.setStatic(owner, target, flipped) }
+        } else {
+            song.setStatic(owner, target, flipped)
+        }
+    }
+
+    /// Put every track and the Master row in Write mode, or (when anything is writing) back in Read.
+    func toggleWriteAll() {
+        let write = !song.isWritingAutomation
+        var s = song
+        let mode: AutoMode = write ? .write : .read
+        s.master.auto.mode = mode
+        for i in s.tracks.indices { s.tracks[i].auto.mode = mode }
+        song = s
+    }
+
+    // MARK: - Writing automation
+
+    /// A mixer move during playback: record it for each owner in Write mode.
+    private func captureMoves(from old: Song, at t: Double) {
+        var s = song
+        var moved = false
+        for owner in [Song.masterID] + s.tracks.map(\.id) where s.automation(owner).writing {
+            for target in s.automationTargets(owner) {
+                guard let a = old.staticValue(owner, target), let b = s.staticValue(owner, target), a != b else { continue }
+                if !moved { beginWriteUndo(old) }
+                moved = true
+                writer.record(owner, target, b, at: t, before: a, in: &s)
             }
         }
-        guard let t = song.tracks.first(where: { $0.id == owner }) else { return 0 }
-        let s = t.strip
-        switch target {
-        case .volume: return s.volumeDB
-        case .pan: return s.pan
-        case .mute: return b(t.mute)
-        case .solo: return b(t.solo)
-        case .eqOn: return b(s.eqOn)
-        case .hpfOn: return b(s.hpfOn)
-        case .lowGain: return s.lowGain
-        case .midGain: return s.midGain
-        case .midFreq: return s.midFreq
-        case .highGain: return s.highGain
-        case .compOn: return b(s.compOn)
-        case .compThreshold: return s.compThreshold
-        case .compMakeup: return s.compMakeup
-        case .send(let id): return s.sends[id] ?? 0
-        default: return 0
+        if moved { setCaptured(s) }
+    }
+
+    /// A plugin parameter moved (by its editor; never by automation playing). Called on main.
+    private func pluginParameterMoved(_ slot: UUID, _ address: AUParameterAddress, _ value: AUValue) {
+        guard isPlaying, let owner = song.automationOwner(ofSlot: slot), song.automation(owner).writing,
+              let p = audio.unit(slot)?.auAudioUnit.parameterTree?.parameter(withAddress: address),
+              p.flags.contains(.flag_IsWritable), let t = transport.currentPosition() else { return }
+        beginWriteUndo(song)
+        var s = song
+        writer.record(owner, .plugin(slot, address), Double(value), at: t, before: nil, step: AudioEngine.steps(p), in: &s)
+        setCaptured(s)
+    }
+
+    /// Apply recorded automation without recording it again.
+    private func setCaptured(_ s: Song) {
+        capturing = true
+        song = s
+        capturing = false
+    }
+
+    private func beginWriteUndo(_ base: Song) {
+        if writeUndo == nil { writeUndo = (base, undoStack.count) }
+    }
+
+    /// End every write pass at song time t. The whole pass, mixer moves included, becomes one undo step.
+    private func finishWriting(at t: Double) {
+        if !writer.isEmpty {
+            var s = song
+            writer.finish(at: t, in: &s)
+            setCaptured(s)
+        }
+        if let u = writeUndo {
+            writeUndo = nil
+            if u.depth < undoStack.count { undoStack.removeSubrange(u.depth...) }
+            if song != u.base {
+                undoStack.append(u.base)
+                redoStack.removeAll()
+            }
         }
     }
 

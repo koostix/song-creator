@@ -428,6 +428,60 @@ enum SelfTest {
         try check(Array(pruned.tracks[0].auto.curves.keys) == [.send(keptBus.id)] && pruned.tracks[0].auto.lanes == [.volume]
                   && pruned.master.auto.isEmpty, "automation of removed buses and plugins goes with them")
 
+        print("Writing automation")
+        do {
+            var ws = Song(name: "W")
+            ws.buses = [Bus(name: "B")]
+            ws.tracks = [Track(name: "T")]
+            let tid = ws.tracks[0].id
+            ws.tracks[0].strip.volumeDB = -6
+            ws.tracks[0].auto.mode = .write
+            var w = AutomationWriter()
+            // A fader that was static: moved at 2 s, held, moved again at 3 s; playback stops at 5 s.
+            ws.tracks[0].strip.volumeDB = -3
+            w.record(tid, .volume, -3, at: 2, before: -6, in: &ws)
+            ws.tracks[0].strip.volumeDB = -1
+            w.record(tid, .volume, -1, at: 3, before: -3, in: &ws)
+            w.finish(at: 5, in: &ws)
+            let v = ws.tracks[0].auto.points(.volume)
+            try check(Automation.evaluate(v, at: 1) == -6 && Automation.evaluate(v, at: 2.5) == -3
+                      && Automation.evaluate(v, at: 4) == -1 && Automation.evaluate(v, at: 6) == -6 && w.isEmpty,
+                      "a written fader holds each value until the next move, and goes back after the pass")
+            try check(ws.tracks[0].strip.volumeDB == -6, "the fader's own setting goes back to where it was")
+            // Over an existing curve: only the written stretch changes.
+            ws.tracks[0].auto.set(.pan, [AutoPoint(time: 0, value: -1), AutoPoint(time: 10, value: 1)])
+            w.record(tid, .pan, 0.5, at: 4, before: 0, in: &ws)
+            w.finish(at: 6, in: &ws)
+            let pan = ws.tracks[0].auto.points(.pan)
+            try check(abs(Automation.evaluate(pan, at: 2)! - -0.6) < 1e-9 && Automation.evaluate(pan, at: 5) == 0.5
+                      && abs(Automation.evaluate(pan, at: 8)! - 0.6) < 1e-9, "writing over a curve keeps it before and after the pass")
+            // A switch steps.
+            w.record(tid, .mute, 1, at: 2, before: 0, in: &ws)
+            w.finish(at: 3, in: &ws)
+            let mute = ws.tracks[0].auto
+            try check(mute.value(.mute, at: 1.99) == 0 && mute.value(.mute, at: 2.5) == 1 && mute.value(.mute, at: 3.5) == 0,
+                      "a switch pressed while writing switches on time and back after the pass")
+            // A drag sends a move every few ms: the points stay far fewer.
+            for i in 0...100 { w.record(tid, .send(ws.buses[0].id), Double(i) / 100, at: 1 + Double(i) * 0.005, before: 0, in: &ws) }
+            w.finish(at: 1.5, in: &ws)
+            let drag = ws.tracks[0].auto.points(.send(ws.buses[0].id))
+            try check(drag.count < 30 && abs(Automation.evaluate(drag, at: 1.25)! - 0.5) < 0.05,
+                      "a drag is thinned to \(drag.count) points and still follows the move")
+            // Playback looping back ends the pass where the loop did.
+            w.record(Song.masterID, .volume, -4, at: 7, before: 0, in: &ws)
+            w.record(Song.masterID, .volume, -8, at: 1, before: 0, in: &ws)
+            w.finish(at: 2, in: &ws)
+            let mv = ws.master.auto
+            try check(mv.value(.volume, at: 1.5) == -8 && mv.value(.volume, at: 7) == -4 && mv.value(.volume, at: 0.5) == 0,
+                      "a pass that loops back starts again from the loop's start")
+            // The mode is saved; READ off in older songs comes back as Off.
+            var round = Automation()
+            round.mode = .write
+            let back = try JSONDecoder().decode(Automation.self, from: JSONEncoder().encode(round))
+            let legacy = try JSONDecoder().decode(Automation.self, from: Data(#"{"read":false}"#.utf8))
+            try check(back.mode == .write && legacy.mode == .off && ws.hasAutomation, "the automation mode is saved")
+        }
+
         print("Old song files")
         let legacy = #"{"id":"6E0B6C2E-0000-4000-8000-000000000001","name":"Old","takes":[],"comp":[{"takeID":"6E0B6C2E-0000-4000-8000-000000000002","start":1,"end":2}]}"#
         let old = try JSONDecoder().decode(Track.self, from: Data(legacy.utf8))

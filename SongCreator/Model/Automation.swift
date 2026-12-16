@@ -118,11 +118,27 @@ extension AutoTarget: Codable, CodingKeyRepresentable, Identifiable {
     init?<T: CodingKey>(codingKey: T) { self.init(key: codingKey.stringValue) }
 }
 
+/// What a track's (or the Master row's) automation does during playback.
+enum AutoMode: String, Codable {
+    /// The curves are ignored: the mixer settings play as they are.
+    case off
+    /// The curves play.
+    case read
+    /// The curves play, and any setting moved during playback is recorded from that moment until playback
+    /// stops (its last value holds until then), replacing what the curve had there.
+    case write
+}
+
 /// The automation on a track or on the master: a curve per setting, and which lanes are on show.
 struct Automation: Codable, Equatable {
     var curves: [AutoTarget: [AutoPoint]] = [:]
-    /// Follow the curves during playback.
-    var read = true
+    var mode = AutoMode.read
+    /// Follow the curves during playback (Read or Write).
+    var read: Bool {
+        get { mode != .off }
+        set { mode = newValue ? (mode == .off ? .read : mode) : .off }
+    }
+    var writing: Bool { mode == .write }
     var show = false
     /// The lanes shown, top to bottom.
     var lanes: [AutoTarget] = [.volume]
@@ -171,11 +187,25 @@ struct Automation: Codable, Equatable {
         // A setting this version doesn't know is skipped rather than failing the whole song.
         let raw = try c.decodeIfPresent([String: [AutoPoint]].self, forKey: .curves) ?? [:]
         curves = Dictionary(uniqueKeysWithValues: raw.compactMap { k, v in AutoTarget(key: k).map { ($0, v) } })
-        read = try c.decodeIfPresent(Bool.self, forKey: .read) ?? d.read
+        if let m = try c.decodeIfPresent(AutoMode.self, forKey: .mode) {
+            mode = m
+        } else {
+            mode = try c.decodeIfPresent(Bool.self, forKey: .read) ?? true ? .read : .off
+        }
         show = try c.decodeIfPresent(Bool.self, forKey: .show) ?? d.show
         let laneKeys = try c.decodeIfPresent([String].self, forKey: .lanes) ?? []
         lanes = laneKeys.compactMap(AutoTarget.init(key:))
         if lanes.isEmpty { lanes = d.lanes }
+    }
+
+    private enum CodingKeys: String, CodingKey { case curves, mode, read, show, lanes }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(Dictionary(uniqueKeysWithValues: curves.map { ($0.key.key, $0.value) }), forKey: .curves)
+        try c.encode(mode, forKey: .mode)
+        try c.encode(show, forKey: .show)
+        try c.encode(lanes, forKey: .lanes)
     }
 }
 
@@ -237,7 +267,105 @@ extension Song {
         return m
     }
 
-    var hasAutomation: Bool { master.auto.isActive || tracks.contains { $0.auto.isActive } }
+    /// Whether playback has to follow automation: something to play, or something being written.
+    var hasAutomation: Bool {
+        master.auto.isActive || master.auto.writing || tracks.contains { $0.auto.isActive || $0.auto.writing }
+    }
+
+    /// Whether anything is in Write mode.
+    var isWritingAutomation: Bool { master.auto.writing || tracks.contains { $0.auto.writing } }
+
+    func automation(_ owner: UUID) -> Automation {
+        owner == Song.masterID ? master.auto : tracks.first { $0.id == owner }?.auto ?? Automation()
+    }
+
+    /// The built-in settings a lane can move, in menu order (plugin parameters come on top of these).
+    func automationTargets(_ owner: UUID) -> [AutoTarget] {
+        if owner == Song.masterID {
+            return [.volume, .limiterOn] + buses.flatMap { [AutoTarget.busReturn($0.id), .busMute($0.id)] }
+        }
+        return [.volume, .pan, .mute, .solo, .eqOn, .hpfOn, .lowGain, .midGain, .midFreq, .highGain,
+                .compOn, .compThreshold, .compMakeup] + buses.map { .send($0.id) }
+    }
+
+    /// A built-in setting's value without automation (what the mixer holds), or nil for a plugin parameter or
+    /// a setting that doesn't exist.
+    func staticValue(_ owner: UUID, _ target: AutoTarget) -> Double? {
+        func b(_ v: Bool) -> Double { v ? 1 : 0 }
+        if owner == Song.masterID {
+            switch target {
+            case .volume: return master.volumeDB
+            case .limiterOn: return b(master.limiterOn)
+            case .busReturn(let id): return buses.first { $0.id == id }?.returnDB
+            case .busMute(let id): return buses.first { $0.id == id }.map { b($0.mute) }
+            default: return nil
+            }
+        }
+        guard let t = tracks.first(where: { $0.id == owner }) else { return nil }
+        let s = t.strip
+        switch target {
+        case .volume: return s.volumeDB
+        case .pan: return s.pan
+        case .mute: return b(t.mute)
+        case .solo: return b(t.solo)
+        case .eqOn: return b(s.eqOn)
+        case .hpfOn: return b(s.hpfOn)
+        case .lowGain: return s.lowGain
+        case .midGain: return s.midGain
+        case .midFreq: return s.midFreq
+        case .highGain: return s.highGain
+        case .compOn: return b(s.compOn)
+        case .compThreshold: return s.compThreshold
+        case .compMakeup: return s.compMakeup
+        case .send(let id): return s.sends[id] ?? 0
+        default: return nil
+        }
+    }
+
+    /// Set a built-in setting's value without automation.
+    mutating func setStatic(_ owner: UUID, _ target: AutoTarget, _ v: Double) {
+        let on = v >= 0.5
+        if owner == Song.masterID {
+            switch target {
+            case .volume: master.volumeDB = v
+            case .limiterOn: master.limiterOn = on
+            case .busReturn(let id): if let i = busIndex(id) { buses[i].returnDB = v }
+            case .busMute(let id): if let i = busIndex(id) { buses[i].mute = on }
+            default: break
+            }
+            return
+        }
+        guard let i = trackIndex(owner) else { return }
+        switch target {
+        case .volume: tracks[i].strip.volumeDB = v
+        case .pan: tracks[i].strip.pan = v
+        case .mute: tracks[i].mute = on
+        case .solo: tracks[i].solo = on
+        case .eqOn: tracks[i].strip.eqOn = on
+        case .hpfOn: tracks[i].strip.hpfOn = on
+        case .lowGain: tracks[i].strip.lowGain = v
+        case .midGain: tracks[i].strip.midGain = v
+        case .midFreq: tracks[i].strip.midFreq = v
+        case .highGain: tracks[i].strip.highGain = v
+        case .compOn: tracks[i].strip.compOn = on
+        case .compThreshold: tracks[i].strip.compThreshold = v
+        case .compMakeup: tracks[i].strip.compMakeup = v
+        case .send(let id): tracks[i].strip.sends[id] = v > 0 ? v : nil
+        default: break
+        }
+    }
+
+    /// What a built-in setting is at time t, automation included.
+    func liveValue(_ owner: UUID, _ target: AutoTarget, at t: Double) -> Double? {
+        automation(owner).value(target, at: t) ?? staticValue(owner, target)
+    }
+
+    /// The track or Master row whose lanes automate a plugin slot (bus plugins belong to the Master row).
+    func automationOwner(ofSlot slot: UUID) -> UUID? {
+        if let t = tracks.first(where: { $0.automatablePlugins.contains { $0.id == slot } }) { return t.id }
+        if (master.inserts + buses.flatMap(\.inserts)).contains(where: { $0.id == slot }) { return Song.masterID }
+        return nil
+    }
 
     /// Every automated plugin parameter that should follow its curve: (slot, address, points).
     var pluginCurves: [(slot: UUID, address: UInt64, points: [AutoPoint])] {
@@ -275,6 +403,96 @@ extension Song {
                 if let slot = t.pluginSlot { return slots.contains(slot) }
                 return t != .limiterOn
             }
+        }
+    }
+}
+
+/// Records setting moves into curves while playing in Write mode. A setting is written from the moment it's
+/// moved until its pass ends (playback stops, jumps or loops), holding its last value in between; after that
+/// the curve it had before carries on, and its mixer setting goes back to where it was.
+struct AutomationWriter {
+    struct Key: Hashable {
+        var owner: UUID
+        var target: AutoTarget
+    }
+
+    struct Pass {
+        var start: Double
+        /// The time of the last point written.
+        var last: Double
+        var value: Double
+        /// The curve before this pass.
+        var original: [AutoPoint]
+        /// The mixer setting before this pass (nil for plugin parameters, which keep where they were left).
+        var originalStatic: Double?
+        var step: Bool
+    }
+
+    private(set) var passes: [Key: Pass] = [:]
+    var isEmpty: Bool { passes.isEmpty }
+
+    /// A drag's points are kept at least this far apart, so a fader move doesn't leave hundreds of them.
+    static let spacing = 0.03
+    /// The written part starts and ends with a jump this short from (and back to) the curve around it.
+    static let edge = 0.005
+
+    /// Write `value` for a setting at song time `t`. `before` is the setting's mixer value just before the move.
+    mutating func record(_ owner: UUID, _ target: AutoTarget, _ value: Double, at t: Double, before: Double?,
+                         step: Bool? = nil, in song: inout Song) {
+        let key = Key(owner: owner, target: target)
+        if let pass = passes[key], t < pass.last - 0.001 {
+            // Playback went back (a loop): that pass is over and this move starts a new one.
+            finish(at: pass.last, in: &song) { $0 == key }
+        }
+        var pts = song.automation(owner).points(target)
+        if var pass = passes[key] {
+            pts.removeAll { $0.time > t }
+            // Move the newest point while it's still close to the one before it; otherwise add one.
+            let n = pts.count
+            if !pass.step, n >= 2, pts[n - 1].time >= pass.start, pts[n - 2].time >= pass.start,
+               t - pts[n - 2].time < AutomationWriter.spacing {
+                pts[n - 1] = AutoPoint(time: t, value: value)
+            } else if n >= 1, abs(pts[n - 1].time - t) < 0.0005 {
+                pts[n - 1].value = value
+            } else {
+                // After a still moment the value held until now, then moved: keep the hold flat.
+                if !pass.step, let last = pts.last, t - last.time > AutomationWriter.spacing, last.value != value {
+                    pts.append(AutoPoint(time: t - AutomationWriter.edge, value: pass.value))
+                }
+                pts.append(AutoPoint(time: t, value: value))
+            }
+            pass.last = t
+            pass.value = value
+            passes[key] = pass
+        } else {
+            let isStep = step ?? target.isSwitch
+            let anchor = t - AutomationWriter.edge
+            let prior = Automation.evaluate(pts, at: anchor, step: isStep) ?? before ?? value
+            var kept = pts.filter { $0.time < anchor }
+            if anchor > 0 { kept.append(AutoPoint(time: anchor, value: prior)) }
+            kept.append(AutoPoint(time: t, value: value))
+            pts = kept
+            passes[key] = Pass(start: anchor, last: t, value: value, original: song.automation(owner).points(target),
+                               originalStatic: before, step: isStep)
+        }
+        song.updateAutomation(owner) { $0.set(target, pts) }
+    }
+
+    /// End the passes (all, or those matching `which`) at song time `t`: the last value holds until `t`, then
+    /// the curve from before carries on.
+    mutating func finish(at t: Double, in song: inout Song, where which: (Key) -> Bool = { _ in true }) {
+        for (key, pass) in passes where which(key) {
+            passes[key] = nil
+            var pts = song.automation(key.owner).points(key.target)
+            let end = max(t, pass.last)
+            pts.removeAll { $0.time > end }
+            if end > pass.last + 0.0005 { pts.append(AutoPoint(time: end, value: pass.value)) }
+            let resume = end + AutomationWriter.edge
+            let after = Automation.evaluate(pass.original, at: resume, step: pass.step) ?? pass.originalStatic ?? pass.value
+            if after != pass.value { pts.append(AutoPoint(time: resume, value: after)) }
+            pts += pass.original.filter { $0.time > resume }
+            song.updateAutomation(key.owner) { $0.set(key.target, pts) }
+            if let s = pass.originalStatic { song.setStatic(key.owner, key.target, s) }
         }
     }
 }

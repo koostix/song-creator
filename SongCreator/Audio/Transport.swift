@@ -97,8 +97,13 @@ final class Transport {
             let when = audio.usesOwnIO
                 ? AVAudioTime(sampleTime: midiBase ?? 0, atRate: audio.sampleRate)
                 : AVAudioTime(hostTime: anchor)
-            for n in audio.tracks.values { n.player?.play(at: when) }
-            audio.clickPlayer.play(at: when)
+            // The system can stop the engine at any moment (a Bluetooth device coming or going), and starting a
+            // player on a stopped engine raises an exception that takes the app down. Its configuration notice
+            // rebuilds the engine.
+            if audio.engine.isRunning {
+                for n in audio.tracks.values { n.player?.play(at: when) }
+                audio.clickPlayer.play(at: when)
+            }
 
             lock.lock(); _anchorHost = anchor; _map = map; lock.unlock()
 

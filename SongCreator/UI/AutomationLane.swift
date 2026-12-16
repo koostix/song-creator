@@ -189,9 +189,14 @@ struct AutomationLane: View {
         HStack(spacing: 6) {
             AutoTargetMenu(session: session, owner: owner, index: index, title: spec.name, color: spec.color)
             if index == 0 {
-                LitButton(label: "READ", on: auto.read, color: .green, width: 38,
-                          help: "Follow this \(owner == Song.masterID ? "row" : "track")'s automation on playback") {
-                    session.updateAutomation(owner) { $0.read.toggle() }
+                let what = owner == Song.masterID ? "row" : "track"
+                LitButton(label: "READ", on: auto.mode == .read, color: .green, width: 38,
+                          help: "Read: this \(what)'s automation plays. Click again to turn it off and hear the mixer as it is.") {
+                    session.updateAutomation(owner, undoable: false) { $0.mode = $0.mode == .read ? .off : .read }
+                }
+                LitButton(label: "WRITE", on: auto.writing, color: Theme.record, width: 42,
+                          help: "Write: while the song plays, whatever you move on this \(what) (faders, knobs, switches, plugin settings) is recorded from then until you stop. The rest of its automation keeps playing.") {
+                    session.updateAutomation(owner, undoable: false) { $0.mode = $0.writing ? .read : .write }
                 }
             }
             Button("Clear") { session.updateAutomation(owner) { [target] in $0.set(target, []) } }

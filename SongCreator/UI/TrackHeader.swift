@@ -50,11 +50,11 @@ struct TrackHeader: View {
                 }
                 HStack(spacing: 4) {
                     LitButton(label: "R", on: track.armed, color: Theme.record, help: "Record arm (A)") { session.toggleArm(track.id) }
-                    LitButton(label: "M", on: track.mute, color: Color.orange, help: "Mute (M)") {
-                        session.updateTrack(track.id, undoable: false) { $0.mute.toggle() }
+                    LitButton(label: "M", on: session.shown(track).mute, color: Color.orange, help: "Mute (M)") {
+                        session.toggleSetting(track.id, .mute)
                     }
-                    LitButton(label: "S", on: track.solo, color: Color.yellow, help: "Solo (S)") {
-                        session.updateTrack(track.id, undoable: false) { $0.solo.toggle() }
+                    LitButton(label: "S", on: session.shown(track).solo, color: Color.yellow, help: "Solo (S)") {
+                        session.toggleSetting(track.id, .solo)
                     }
                     if track.kind == .midi {
                         quantizeMenu
@@ -67,7 +67,8 @@ struct TrackHeader: View {
                             session.updateTrack(track.id, undoable: false) { $0.monitor.toggle() }
                         }
                     }
-                    LitButton(label: "A", on: track.auto.show, color: .green, help: "Show automation: any of this track's settings, sends and plugin parameters") {
+                    LitButton(label: "A", on: track.auto.show, color: track.auto.writing ? Theme.record : .green,
+                              help: "Show automation: any of this track's settings, sends and plugin parameters") {
                         session.updateTrack(track.id, undoable: false) { $0.auto.show.toggle() }
                     }
                     Group {

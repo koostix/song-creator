@@ -188,6 +188,11 @@ final class AudioEngine {
     private(set) var pluginErrors: [UUID: String] = [:]
     /// Called on the main thread when a plugin finishes loading (the session re-syncs).
     var onPluginsChanged: (() -> Void)?
+    /// A plugin parameter was moved by something other than the engine (its editor, say). Called on any thread.
+    var onParameterMoved: ((UUID, AUParameterAddress, AUValue) -> Void)?
+    /// Each loaded plugin's parameter observer. The engine sets parameters with it as the originator, so its
+    /// own changes (automation playing, tempo sync) don't come back as moves.
+    private var paramTokens: [UUID: AUParameterObserverToken] = [:]
 
     let meters = MeterStore()
 
@@ -221,6 +226,7 @@ final class AudioEngine {
         for (id, unit) in units {
             carriedStates[id] = unit.auAudioUnit.fullState
             PluginWindows.close(id)
+            stopObserving(id, unit)
         }
         units = [:]
         pluginErrors = [:]
@@ -549,6 +555,7 @@ final class AudioEngine {
             }
             units[id] = nil
             PluginWindows.close(id)
+            stopObserving(id, unit)
         }
         applyParameters(song)
     }
@@ -798,12 +805,22 @@ final class AudioEngine {
                     try? unit.auAudioUnit.allocateRenderResources()
                 }
                 self.units[slot.id] = unit
+                if let tree = unit.auAudioUnit.parameterTree {
+                    let id = slot.id
+                    self.paramTokens[id] = tree.token(byAddingParameterObserver: { [weak self] address, value in
+                        self?.onParameterMoved?(id, address, value)
+                    })
+                }
                 self.onPluginsChanged?()
             }
         }
     }
 
     func unit(_ slot: UUID) -> AVAudioUnit? { units[slot] }
+
+    private func stopObserving(_ id: UUID, _ unit: AVAudioUnit) {
+        if let token = paramTokens.removeValue(forKey: id) { unit.auAudioUnit.parameterTree?.removeParameterObserver(token) }
+    }
     func isLoading(_ slot: UUID) -> Bool { loading.contains(slot) }
 
     /// A plugin's current state for saving.
@@ -842,7 +859,7 @@ final class AudioEngine {
         var sends: [UUID: [UUID: (AVAudioMixerNode, AVAudioNodeBus)]] = [:]
         var busOutputs: [UUID: AVAudioMixerNode] = [:]
         /// Automated plugin parameters of loaded plugins, and whether each one steps rather than slides.
-        var params: [AutoTarget: (param: AUParameter, step: Bool)] = [:]
+        var params: [AutoTarget: (param: AUParameter, step: Bool, token: AUParameterObserverToken?)] = [:]
     }
     private let autoLock = NSLock()
     private var autoLinks = AutoLinks()
@@ -858,7 +875,7 @@ final class AudioEngine {
         links.busOutputs = buses.mapValues(\.output)
         for c in song.pluginCurves {
             guard let p = units[c.slot]?.auAudioUnit.parameterTree?.parameter(withAddress: c.address) else { continue }
-            links.params[.plugin(c.slot, c.address)] = (p, AudioEngine.steps(p))
+            links.params[.plugin(c.slot, c.address)] = (p, AudioEngine.steps(p), paramTokens[c.slot])
         }
         return links
     }
@@ -909,10 +926,10 @@ final class AudioEngine {
 
     private func applyPlugins(_ song: Song, at t: Double, _ links: AutoLinks) {
         for c in song.pluginCurves {
-            guard let (p, step) = links.params[.plugin(c.slot, c.address)],
+            guard let (p, step, token) = links.params[.plugin(c.slot, c.address)],
                   let v = Automation.evaluate(c.points, at: t, step: step) else { continue }
             let value = AUValue(max(Double(p.minValue), min(Double(p.maxValue), v)))
-            if abs(p.value - value) > 1e-6 { p.value = value }
+            if abs(p.value - value) > 1e-6 { p.setValue(value, originator: token) }
         }
     }
 
@@ -972,7 +989,7 @@ final class AudioEngine {
             // An automated delay time wins over the sync.
             guard song.pluginCurves.first(where: { $0.slot == slot.id && $0.address == 1 }) == nil else { continue }
             let wanted = AUValue(min(2, division.beats * song.secondsPerBeat))
-            if abs(time.value - wanted) > 0.0001 { time.value = wanted }
+            if abs(time.value - wanted) > 0.0001 { time.setValue(wanted, originator: paramTokens[slot.id]) }
         }
         clickPlayer.volume = Float(song.clickVolume)
     }

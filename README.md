@@ -26,6 +26,7 @@ A native macOS multitrack recorder for getting a song down in one sitting: recor
 - Audio Unit effects on the master too, before the master fader and limiter
 - A resizable mixer (drag its top edge, or ⇧X to fill the window) that shows more effects as it grows
 - Automation for any setting: volume, pan, mute, solo, EQ, compressor, sends and plugin parameters on each track, plus a Master row for the master fader, limiter, bus returns and their plugins
+- Automation write mode: press WRITE and mix while the song plays; every fader, knob, switch and plugin setting you move is recorded, then plays back (and bounces) in Read
 - A master limiter
 - Offline mixdown to WAV (16 or 24 bit) or AAC, named with the date and time
 

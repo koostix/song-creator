@@ -124,9 +124,10 @@ enum SmokeTest {
             check(p.frames > 0 && p.peak > 0, "\(label): file has sound (peak \(String(format: "%.4f", p.peak)), \(p.frames) frames)")
             session.play(from: 0)
             spin(0.6)
-            let playing = session.isPlaying && session.audio.engine.isRunning && session.playhead.position > 0.1
+            let wasPlaying = session.isPlaying, engineRan = session.audio.engine.isRunning, position = session.playhead.position
+            let playing = wasPlaying && engineRan && position > 0.1
             session.stop()
-            check(playing, "\(label): plays back")
+            check(playing, "\(label): plays back\(playing ? "" : " — playing \(wasPlaying), engine \(engineRan), position \(String(format: "%.3f", position)), message \(session.message ?? "none")")")
         }
 
         func newSession(_ name: String) -> Session {
@@ -172,6 +173,24 @@ enum SmokeTest {
                 spin(0.3)
                 check(kept, "a track can't be deleted while it's recording")
             }
+            s.close()
+        }
+
+        // A saved input that isn't plugged in: the engine falls back to the default, and device-list notices
+        // (building the engine makes one) must not keep rebuilding it and stopping playback.
+        do {
+            Prefs.inputUID = "no-such-device"; Prefs.outputUID = "BuiltInSpeakerDevice"
+            Prefs.inputEnabled = true; Prefs.bufferFrames = 256
+            let s = newSession("unplugged input")
+            s.message = nil
+            s.play(from: 0)
+            spin(0.3)
+            NotificationCenter.default.post(name: .audioDevicesChanged, object: nil)
+            spin(0.5)
+            let still = s.isPlaying, position = s.playhead.position
+            s.stop()
+            check(still && position > 0.3 && s.message == nil,
+                  "a saved input that's unplugged doesn't interrupt playback (playing \(still), position \(String(format: "%.2f", position)), message \(s.message ?? "none"))")
             s.close()
         }
 
@@ -476,6 +495,50 @@ enum PluginTest {
             let afterMute = session.audio.meters.level(tid)   // the meter falls away over a few hundred ms
             check(beforeMute > 0.05 && afterMute < 0.01,
                   String(format: "mute automation turns the track off on time (%.3f → %.4f)", beforeMute, afterMute))
+
+            // Writing: moves made while the song plays become automation, then play back in Read.
+            session.updateAutomation(tid) { $0.set(.mute, []) }
+            session.updateAutomation(tid, undoable: false) { $0.mode = .write }
+            spin(0.4)
+            let undoBefore = session.canUndo
+            let w0 = session.transport.currentPosition() ?? 0
+            session.updateTrack(tid, undoable: false) { $0.strip.volumeDB = -20 }
+            spin(1)
+            let w1 = session.transport.currentPosition() ?? 0
+            session.updateTrack(tid, undoable: false) { $0.strip.volumeDB = -10 }
+            var moved: (AUParameter, AUValue)?
+            if let p = session.automatableParameters(aslot)?.first(where: { !AudioEngine.steps($0) && $0.maxValue > $0.minValue }) {
+                let v = p.minValue + (p.maxValue - p.minValue) * 0.37
+                p.value = v   // as its editor would
+                moved = (p, v)
+            }
+            spin(0.5)
+            session.toggleSetting(tid, .mute)
+            let w2 = session.transport.currentPosition() ?? 0
+            spin(0.5)
+            session.stop()
+            let wa = session.song.tracks[0].auto
+            let vol = wa.points(.volume)
+            check(Automation.evaluate(vol, at: w0 + 0.5) == -20 && Automation.evaluate(vol, at: w1 + 0.2) == -10
+                  && Automation.evaluate(vol, at: max(0, w0 - 0.2)) == 0 && session.song.tracks[0].strip.volumeDB == 0,
+                  "fader moves while writing are recorded (\(vol.count) points), and the fader's own setting goes back")
+            check(wa.value(.mute, at: w2 + 0.1) == 1 && wa.value(.mute, at: w2 - 0.2) == 0, "a mute pressed while writing is recorded")
+            if let (p, v) = moved {
+                check(wa.points(.plugin(aslot, p.address)).contains { abs($0.value - Double(v)) < 1e-4 },
+                      "\(p.displayName) moved in its editor while writing is recorded")
+            }
+            // Read it back: the fader follows what was written.
+            session.updateAutomation(tid, undoable: false) { $0.mode = .read }
+            session.play(from: w0 + 0.2)
+            spin(0.5)
+            let heard = session.audio.tracks[tid]?.strip.outputVolume ?? -1
+            session.stop()
+            check(abs(heard - AudioEngine.gain(-20)) < 0.01,
+                  String(format: "written automation plays back in Read (volume %.3f, wanted %.3f)", heard, AudioEngine.gain(-20)))
+            session.undo()
+            let undone = session.song.tracks[0].auto
+            check(undone.points(.volume).isEmpty && undone.points(.mute).isEmpty && session.canUndo == undoBefore,
+                  "one undo takes back the whole pass")
             session.stop()
             tapped?.removeTap(onBus: 0)
             session.close()

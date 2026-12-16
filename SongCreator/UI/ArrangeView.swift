@@ -419,7 +419,7 @@ struct MasterRow: View {
                 Image(systemName: "slider.vertical.3").font(.system(size: 10)).foregroundStyle(Theme.dim)
                 Text("Master").font(.system(size: 12, weight: .semibold))
                 Spacer()
-                LitButton(label: "A", on: auto.show, color: .green,
+                LitButton(label: "A", on: auto.show, color: auto.writing ? Theme.record : .green,
                           help: "Show automation for the master, the effect buses and their plugins") {
                     session.updateAutomation(Song.masterID, undoable: false) { $0.show.toggle() }
                 }
