@@ -102,6 +102,11 @@ struct SongCreatorApp: App {
                     if let url = model.session?.projectURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 }
             }
+            CommandGroup(replacing: .help) {
+                Button("Keyboard Shortcuts") { NotificationCenter.default.post(name: .showShortcuts, object: nil) }
+                    .keyboardShortcut("/", modifiers: .command)
+                    .disabled(model.session == nil)
+            }
         }
 
         Settings {
@@ -133,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension Notification.Name {
     static let importAudio = Notification.Name("SongCreator.importAudio")
     static let showExport = Notification.Name("SongCreator.showExport")
+    static let showShortcuts = Notification.Name("SongCreator.showShortcuts")
 }
 
 struct RootView: View {

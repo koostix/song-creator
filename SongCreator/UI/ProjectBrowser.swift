@@ -217,7 +217,7 @@ struct ProjectBrowser: View {
                 .font(.title3.bold())
             if search.isEmpty && statusFilter == nil {
                 Text(currentProject.map { "New songs you start here go into \($0)." }
-                     ?? "Start one and press R to record your first idea.")
+                     ?? "Start one and press ⌘Return to record your first idea.")
                     .foregroundStyle(Theme.dim)
                 Button { model.newSong(in: currentProject) } label: { Label("New Song", systemImage: "plus") }
                     .controlSize(.large)

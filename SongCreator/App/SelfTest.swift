@@ -1070,7 +1070,7 @@ enum SelfTest {
         try check(typedRMS > 0.002, "a typed note plays through the MIDI track's instrument")
         try check(session.typingKeyDown("a", keyCode: 0, isRepeat: false) && session.typingKeyDown("k", keyCode: 40, isRepeat: false),
                   "A and K are note keys")
-        try check(!session.typingKeyDown("r", keyCode: 15, isRepeat: false), "R stays free for record")
+        try check(!session.typingKeyDown("r", keyCode: 15, isRepeat: false), "R isn't a note key")
         _ = session.typingKeyDown("x", keyCode: 7, isRepeat: false)
         try check(session.typingOctave == 5 && Session.noteName(12 * (session.typingOctave + 1)) == "C5", "X moves up an octave")
         try check(session.typingKeyUp(keyCode: 0) && session.typingKeyUp(keyCode: 40) && !session.typingKeyUp(keyCode: 0),

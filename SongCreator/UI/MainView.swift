@@ -6,6 +6,7 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @State private var keyMonitor: Any?
     @State private var showExport = false
+    @State private var showShortcuts = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,11 +38,13 @@ struct MainView: View {
         .onAppear { installKeys() }
         .onDisappear { if let keyMonitor { NSEvent.removeMonitor(keyMonitor) } }
         .onReceive(NotificationCenter.default.publisher(for: .showExport)) { _ in showExport = true }
+        .onReceive(NotificationCenter.default.publisher(for: .showShortcuts)) { _ in showShortcuts.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             session.releaseTypingNotes()   // no stuck notes when switching apps mid-chord
         }
         .onReceive(NotificationCenter.default.publisher(for: .importAudio)) { _ in importPanel() }
         .sheet(isPresented: $showExport) { ExportSheet(session: session) }
+        .sheet(isPresented: $showShortcuts) { ShortcutsSheet() }
     }
 
     private func importPanel() {
@@ -54,6 +57,8 @@ struct MainView: View {
 
     /// Single-key shortcuts, like a hardware recorder. Ignored while typing in a text field.
     private func installKeys() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        NSApp.keyWindow?.makeFirstResponder(nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { event in
             // Releases always reach musical typing, even if focus moved while a key was held.
             if event.type == .keyUp {
@@ -65,7 +70,7 @@ struct MainView: View {
                 return nil
             }
             if let responder = NSApp.keyWindow?.firstResponder, responder is NSText { return event }
-            if NSApp.keyWindow?.attachedSheet != nil || NSApp.modalWindow != nil || showExport { return event }
+            if NSApp.keyWindow?.attachedSheet != nil || NSApp.modalWindow != nil || showExport || showShortcuts { return event }
             // Keys typed in the Settings window aren't for the song.
             if let w = event.window, w.identifier?.rawValue.contains("Settings") == true || w.title.contains("Settings") { return event }
             let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
@@ -75,6 +80,10 @@ struct MainView: View {
                 return nil
             }
             if flags == .command {
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    if !event.isARepeat { session.toggleRecord() }
+                    return nil
+                }
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case "k": TypingToggle.toggle(session); return nil
                 case "c": session.copyRegions(); return nil
@@ -89,18 +98,17 @@ struct MainView: View {
             let selected = s.selectedTrackID ?? s.song.tracks.first?.id
 
             switch event.keyCode {
-            case 49: s.togglePlay(); return nil                       // space
-            case 36, 76: s.goToStart(); return nil                    // return / enter
+            case 49: if !event.isARepeat { s.togglePlay() }; return nil    // space
+            case 36, 76: s.goToStart(); return nil                         // return / enter
             case 123: option ? s.jumpMarker(forward: false) : s.nudgeBar(forward: false); return nil
             case 124: option ? s.jumpMarker(forward: true) : s.nudgeBar(forward: true); return nil
-            case 51, 117: s.deleteSelection(); return nil             // delete
-            case 53: s.selection = nil; s.selectedRegions = []; return nil   // escape
+            case 51, 117: s.deleteSelection(); return nil                  // delete
+            case 53: s.selection = nil; s.selectedRegions = []; return nil // escape
             default: break
             }
 
             guard let ch = event.charactersIgnoringModifiers?.lowercased().first else { return event }
             switch ch {
-            case "r": s.toggleRecord()
             case "b": s.splitAtPlayhead()
             case "j": s.jamMode.toggle()
             case "l": shift ? s.loopSelection() : s.toggleLoop()
@@ -126,6 +134,9 @@ struct MainView: View {
             case "=", "+": s.pixelsPerSecond = min(800, s.pixelsPerSecond * 1.25)
             case "-": s.pixelsPerSecond = max(4, s.pixelsPerSecond / 1.25)
             case "1"..."9": s.jumpToMarker(index: Int(String(ch))! - 1)
+            case "/":
+                if shift || event.characters == "?" { showShortcuts.toggle() } else { return event }
+            case "?": showShortcuts.toggle()
             default: return event
             }
             return nil
@@ -155,13 +166,21 @@ struct StatusBar: View {
                 }
                 Button("Dismiss") { session.message = nil }.buttonStyle(.link)
             } else {
-                Text(session.isRecording ? "Recording… press R or Space to stop"
+                Text(session.isRecording ? "Recording… press ⌘Return or Space to stop"
                      : session.musicalTyping ? StatusBar.keysHint(session)
-                     : session.jamReady ? "JAM is on: press R to record one long take over the repeating loop. It's pasted out to match when you stop."
-                     : "Space play · R record · L loop · J jam · B split · ⇧M marker · Z fit · X mixer · ⌘K keys · drag across a take lane to comp")
+                     : session.jamReady ? "JAM is on: press ⌘Return to record one long take over the repeating loop. It's pasted out to match when you stop."
+                     : "Space play · ⌘Return record · L loop · J jam · B split · ⇧M marker · Z fit · X mixer · ⌘K keys · ? shortcuts")
                     .foregroundStyle(Theme.dim)
             }
             Spacer()
+            Button {
+                NotificationCenter.default.post(name: .showShortcuts, object: nil)
+            } label: {
+                Label("Shortcuts", systemImage: "keyboard")
+                    .foregroundStyle(Theme.dim)
+            }
+            .buttonStyle(.plain)
+            .help("Show all keyboard shortcuts (? or ⌘/)")
             if session.monitoringMuted && session.song.tracks.contains(where: { $0.monitor && $0.armed && $0.kind == .audio }) {
                 Label("Monitoring muted: speakers", systemImage: "speaker.slash.fill")
                     .foregroundStyle(Color.orange)
@@ -222,7 +241,7 @@ struct TransportBar: View {
                 TransportButton(icon: session.isPlaying ? "stop.fill" : "play.fill",
                                 active: session.isPlaying && !session.isRecording, help: "Play / Stop (Space)") { session.togglePlay() }
                 TransportButton(icon: "record.circle.fill", active: session.isRecording, activeColor: Theme.record,
-                                tint: Theme.record, help: "Record (R)") { session.toggleRecord() }
+                                tint: Theme.record, help: "Record (⌘Return)") { session.toggleRecord() }
                 PositionDisplay(session: session, playhead: session.playhead)
             }
 
@@ -377,19 +396,36 @@ struct PositionDisplay: View {
 
 struct TempoControl: View {
     @Bindable var session: Session
+    @State private var editing = false
     @State private var text = ""
     @FocusState private var focused: Bool
 
     var body: some View {
         HStack(spacing: 4) {
             VStack(spacing: 0) {
-                TextField("", text: $text)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                    .multilineTextAlignment(.center)
-                    .frame(width: 46)
-                    .focused($focused)
-                    .onSubmit(commit)
+                Group {
+                    if editing {
+                        TextField("", text: $text)
+                            .textFieldStyle(.plain)
+                            .multilineTextAlignment(.center)
+                            .focused($focused)
+                            .onSubmit(commit)
+                            .onExitCommand { cancel() }
+                            .onAppear {
+                                text = format(session.song.tempo)
+                                focused = true
+                            }
+                            .onChange(of: focused) { _, f in if !f && editing { commit() } }
+                    } else {
+                        Text(format(session.song.tempo))
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture { editing = true }
+                            .help("Click to type a tempo (30–300 BPM)")
+                    }
+                }
+                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                .frame(width: 46, height: 18)
                 Text("BPM").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.dim).fixedSize()
             }
             VStack(spacing: 1) {
@@ -417,9 +453,6 @@ struct TempoControl: View {
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("Time signature")
         }
-        .onAppear { text = format(session.song.tempo) }
-        .onChange(of: session.song.tempo) { _, v in if !focused { text = format(v) } }
-        .onChange(of: focused) { _, f in if !f { commit() } }
     }
 
     private func nudge(_ dir: Double) {
@@ -429,10 +462,17 @@ struct TempoControl: View {
 
     private func format(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
 
+    private func cancel() {
+        editing = false
+        focused = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
+    }
+
     private func commit() {
         if let v = Double(text), v >= 30, v <= 300 { session.edit { $0.tempo = v } }
-        text = format(session.song.tempo)
+        editing = false
         focused = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
     }
 }
 
@@ -548,5 +588,117 @@ struct TypingToggle: View {
         }
         .buttonStyle(.plain)
         .font(.system(size: 10, weight: .bold))
+    }
+}
+
+/// Complete reference of every keyboard shortcut in the app, opened with `?`, `⌘/`, or the status bar button.
+struct ShortcutsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private struct GroupSection: Identifiable {
+        let id: String
+        let rows: [(key: String, action: String)]
+    }
+
+    private static let leftColumn: [GroupSection] = [
+        GroupSection(id: "Transport & Recording", rows: [
+            ("Space", "Play / Stop"),
+            ("⌘Return", "Record (again to stop)"),
+            ("Return", "Go to start"),
+            ("L / ⇧L", "Loop on/off / Set loop to selection"),
+            ("J", "Jam over the loop"),
+            ("P / ⇧P", "Auto-punch on/off / Set punch to selection"),
+            ("C", "Click (metronome) on/off"),
+        ]),
+        GroupSection(id: "Navigation & Markers", rows: [
+            ("← / →", "Move playhead a bar"),
+            ("⌥← / ⌥→", "Previous / next section marker"),
+            ("1 – 9", "Jump to section marker 1–9"),
+            ("⇧M", "Add section marker at playhead"),
+        ]),
+        GroupSection(id: "Musical Typing (⌘K)", rows: [
+            ("⌘K", "Computer keyboard as MIDI on/off"),
+            ("A – '", "Play notes (W, E, T, Y, U, O, P sharps)"),
+            ("Z / X", "Octave down / up"),
+            ("C / V", "Velocity down / up"),
+        ]),
+    ]
+
+    private static let rightColumn: [GroupSection] = [
+        GroupSection(id: "Tracks & Editing", rows: [
+            ("T / ⇧T", "New audio / MIDI track"),
+            ("A / M / S", "Arm / Mute / Solo selected track(s)"),
+            ("B", "Split at playhead"),
+            ("⌘C / ⌘V / ⌘D", "Copy / Paste / Duplicate regions"),
+            ("⌫ / ⌦", "Delete selected regions"),
+            ("Esc", "Clear selection"),
+            ("⌘Z / ⇧⌘Z", "Undo / Redo"),
+            ("Tab / ⇧Tab", "Next / previous track while renaming"),
+        ]),
+        GroupSection(id: "View & Mixer", rows: [
+            ("X / ⇧X", "Toggle mixer / Mixer fills window"),
+            ("Z", "Zoom to fit whole song"),
+            ("= / −", "Zoom in / out (or pinch, ⌘-scroll)"),
+            ("? / ⌘/", "Show keyboard shortcuts"),
+        ]),
+        GroupSection(id: "Song & App", rows: [
+            ("⌘N / ⌘O", "New song / Song list"),
+            ("⌘S", "Save now"),
+            ("⇧⌘I", "Import audio files"),
+            ("⌘E", "Export mixdown"),
+            ("⌘,", "Audio settings"),
+        ]),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Keyboard Shortcuts").font(.title2.bold())
+                Spacer()
+                Text("Single-key shortcuts pause while typing in a text field.")
+                    .font(.caption).foregroundStyle(Theme.dim)
+            }
+            HStack(alignment: .top, spacing: 24) {
+                column(Self.leftColumn)
+                column(Self.rightColumn)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 680)
+        .background(Theme.panel)
+        .preferredColorScheme(.dark)
+    }
+
+    private func column(_ sections: [GroupSection]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(section.id)
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Theme.accent)
+                        .textCase(.uppercase)
+                    ForEach(section.rows, id: \.key) { row in
+                        HStack(spacing: 10) {
+                            Text(row.key)
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.08)))
+                                .frame(minWidth: 88, alignment: .center)
+                            Text(row.action)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Theme.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

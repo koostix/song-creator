@@ -55,11 +55,11 @@ You can also build it yourself from this source, which avoids the warning.
 
 ## Getting started
 
-Press `T` to add an audio track, `A` to arm it, then `R` to record and `R` again to stop. Use headphones when you overdub, so the backing tracks don't bleed into the mic.
+Press `T` to add an audio track, `A` to arm it, then `⌘Return` to record and `⌘Return` (or `Space`) to stop. Use headphones when you overdub, so the backing tracks don't bleed into the mic.
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
-| Space | Play / stop | R | Record (again to stop) |
+| Space | Play / stop | ⌘Return | Record (again to stop) |
 | Return | Go to start | ← → | Move a bar |
 | ⌥← ⌥→ | Previous / next section | 1–9 | Jump to section |
 | L / ⇧L | Loop on/off / loop selection | J | Jam over the loop |
@@ -71,7 +71,7 @@ Press `T` to add an audio track, `A` to arm it, then `R` to record and `R` again
 | ⌘E | Export mixdown | = / − | Zoom in / out (or pinch, ⌘-scroll) |
 | ⌫ | Delete selected regions | Esc | Clear selection |
 | ⌘Z ⇧⌘Z | Undo / redo | Tab | While renaming: next track |
-| ⌘, | Audio settings | | |
+| ⌘, | Audio settings | ? / ⌘/ | Keyboard shortcuts reference |
 
 ## Known limits
 
